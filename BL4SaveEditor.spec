@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_delvewheel_libs_directory, collect_submodules
 from PyInstaller.building.datastruct import TOC
 
 ROOT = Path(SPECPATH).resolve()
@@ -26,6 +26,11 @@ binaries = [
     (str(VENDOR / "bin" / "HuskarUIBasic.dll"), "vendor/huskarui/bin"),
     (str(VENDOR / "bin" / "HuskarUIImpl.dll"), "vendor/huskarui/bin"),
 ]
+
+# Both wheels load their DLLs from their own .libs directories. PyInstaller's
+# dependency scan can collect a shared DLL into just one of those directories.
+for package in ("numpy", "pandas"):
+    data, binaries = collect_delvewheel_libs_directory(package, datas=data, binaries=binaries)
 
 hidden = [
     "ui_huskar", "ui_huskar.__main__", "ui_huskar.runtime",

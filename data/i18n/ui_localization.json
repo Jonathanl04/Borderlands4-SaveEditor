@@ -292,6 +292,7 @@
       "apply_profile_changes": "应用 Profile 货币更改",
       "sync_levels": "同步背包所有物品等级至当前角色等级",
       "toggle_infinite_ammo": "切换无限弹药",
+      "toggle_unlimited_reserve_ammo": "无限备用弹药",
       "refill_ammo": "补满弹药",
       "toggle_demigod": "切换锁血",
       "toggle_health_lock": "锁定生命",

@@ -8,7 +8,7 @@ import math
 import time
 
 VERSION = '0.10.31'
-REVISION = 'slot-maintenance-20261027.22'
+REVISION = 'slot-maintenance-20261027.23'
 
 # Weapon values, movement, crit, stamina and cooldown features change only when the
 # game rebuilds them (equip, reload, buffs): refresh them at 5 Hz.  Health and shield
@@ -195,10 +195,25 @@ def install(m):
     key_cache = {}
     equipped_cache = [0., 0, []]
     slow_last = [0.]
+    reserve_last = 0.
     health_layers = {}
     struct_missing = {}
     skill_cache = [0., 0, None, '']
     base_selected_skill = getattr(m, '_runtime_selected_action_skill', None)
+    m._RUNTIME_STATE.setdefault('unlimited_reserve_ammo', False)
+
+    def refill_reserve_ammo(pawn):
+        library = m._runtime_static('OakWeaponStatics')
+        give = m._get_field(library, 'GiveAmmoToCurrentCharacterWeapon')
+        if not callable(give):
+            return False
+        # bLoaded=False targets the active weapon's reserve ammo pool.
+        ok, _, _ = m._runtime_call_first(
+            lambda: give(pawn, 100, False, True, True),
+            lambda: give(OwnerContext=pawn, Amount=100, bLoaded=False,
+                         bAsPercent=True, bAllowForHeavyWeapons=True),
+        )
+        return ok
 
     def cached(name, obj, read):
         if context[0] is None:
@@ -481,6 +496,7 @@ def install(m):
         return writes
 
     def maintain(force=False, *, refresh_xp=True):
+        nonlocal reserve_last
         stats['ticks'] += 1
         now = time.perf_counter()
         if not force and now-m._RUNTIME_LAST_MAINTAIN < m._RUNTIME_INTERVAL:
@@ -496,14 +512,21 @@ def install(m):
             active |= any(float(state.get(k, 1.)) != 1. for k in ('fire_rate_scale','movement_speed_scale',
                 'jump_height_scale','critical_damage_scale','magazine_capacity_scale','projectile_speed_scale'))
             active |= bool(m._RUNTIME_ORIGINALS or m._RUNTIME_JUMP_GOALS)
-            if not active:
+            reserve_due = state['unlimited_reserve_ammo'] and (force or now - reserve_last >= SLOW_INTERVAL)
+            if not active and not reserve_due:
                 return 0
             pawn = m._runtime_pawn()
             if pawn is None:
                 return 0
+            writes = 0
+            if reserve_due:
+                reserve_last = now
+                writes += refill_reserve_ammo(pawn)
+            if not active:
+                stats['writes'] += writes
+                return writes
             context[0] = equipped(pawn, now)
             # The formerly unconditional FOV scan has deliberately been removed.
-            writes = 0
             if force or now - slow_last[0] >= SLOW_INTERVAL:
                 slow_last[0] = now
                 stats['slow_runs'] += 1
@@ -534,6 +557,16 @@ def install(m):
             stats['total_ms'] += ms
 
     def action(name, params=None):
+        if name == 'toggle_unlimited_reserve_ammo':
+            state = m._RUNTIME_STATE
+            enabled = bool((params or {}).get('enabled', not state['unlimited_reserve_ammo']))
+            if enabled:
+                pawn = m._runtime_pawn()
+                if pawn is None or not refill_reserve_ammo(pawn):
+                    return m._runtime_result_state(dict(ok=False, action=name,
+                                                        error='Reserve ammo unavailable for the current character.'))
+            state['unlimited_reserve_ammo'] = enabled
+            return m._runtime_result_state(dict(ok=True, action=name))
         if name in ('set_fov','reset_fov','set_base_fov','set_viewmodel_fov'):
             return dict(ok=False, action=name, error='FOV controls have been removed.')
         if name == 'maintenance_diagnostics':

@@ -292,6 +292,7 @@
       "apply_profile_changes": "Profil-Währung übernehmen",
       "sync_levels": "Level aller Rucksack-Gegenstände an Charakterlevel angleichen",
       "toggle_infinite_ammo": "Unendliche Munition",
+      "toggle_unlimited_reserve_ammo": "Unbegrenzte Reservemunition",
       "refill_ammo": "Munition auffüllen",
       "toggle_demigod": "Halbgott-Modus",
       "toggle_health_lock": "Gesundheit sperren",

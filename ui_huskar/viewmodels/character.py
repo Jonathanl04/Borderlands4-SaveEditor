@@ -26,6 +26,7 @@ TOGGLE_FEATURES = {
     "toggle_gadget_no_cd": "gadget_no_cd", "toggle_stamina_lock": "stamina_lock",
     "toggle_guaranteed_crit": "guaranteed_crit",
     "toggle_infinite_jump": "infinite_jump",
+    "toggle_unlimited_reserve_ammo": "unlimited_reserve_ammo",
 }
 
 WORLD_PRESETS = (
@@ -61,6 +62,7 @@ LIVE_SECTIONS = (
     )),
     ("live_weapon", (
         ("toggle_infinite_ammo", "toggle_infinite_ammo"),
+        ("toggle_unlimited_reserve_ammo", "toggle_unlimited_reserve_ammo"),
         ("refill_ammo", "refill_ammo"),
         ("toggle_instant_reload", "toggle_instant_reload"),
         ("toggle_no_overheat", "toggle_no_overheat"),
@@ -405,6 +407,8 @@ class CharacterViewModel(PageViewModel):
         for section_key, actions in LIVE_SECTIONS:
             items = []
             for label_key, action in actions:
+                if action == "toggle_unlimited_reserve_ammo" and "unlimited_reserve_ammo" not in self._live_state:
+                    continue
                 items.append({
                     "action": action,
                     "label": buttons.get(label_key, label_key),
