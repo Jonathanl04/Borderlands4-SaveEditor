@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import cache, cached_property, lru_cache
 from math import ceil, floor
 import re
-from struct import pack, unpack
+from struct import Struct
 from typing import Any, Iterable
+
+_F32 = Struct("<f")
 
 
 # Fallback only. The live values come from the exported index via
@@ -57,6 +61,7 @@ def load_rarity_stat_scale(index: dict[str, Any] | None) -> dict[str, float]:
 
 WEAPON_TYPE_BY_ROOT_SUFFIX = {"ps": "Pistol", "sg": "Shotgun", "ar": "AssaultRifle", "sm": "SMG", "sr": "Sniper"}
 PRIMARY_ELEMENT_COMPONENTS = frozenset(range(10, 15))
+_PRIMARY_ELEMENT_REFS = frozenset(f"1:{component}" for component in PRIMARY_ELEMENT_COMPONENTS)
 ELEMENT_NAMES = ("corrosive", "cryo", "fire", "radiation", "shock")
 STATUS_APPLICATION_DEFAULTS = {
     "corrosive": {"dps_scalar": 0.155, "chance": 0.05},
@@ -101,10 +106,11 @@ EQUIP_TIME_BASE = {"Pistol": 1.15, "SMG": 1.15, "Shotgun": 1.25, "AssaultRifle":
 
 def f32(value: float) -> float:
     """Round exactly as a single-precision game-side intermediate."""
-    return unpack("<f", pack("<f", value))[0]
+    return _F32.unpack(_F32.pack(value))[0]
 
 
-def _serial_part_keys(decoded: str, root_id: str) -> list[str]:
+@lru_cache(maxsize=256)
+def _serial_part_keys(decoded: str, root_id: str) -> tuple[str, ...]:
     keys: list[str] = []
     for token in re.findall(r"\{([^{}]+)\}", decoded):
         group, separator, payload = token.partition(":")
@@ -114,19 +120,115 @@ def _serial_part_keys(decoded: str, root_id: str) -> list[str]:
             continue
         if group.strip().isdigit():
             keys.extend(f"{group.strip()}:{part_id}" for part_id in re.findall(r"\d+", payload))
-    return keys
+    return tuple(keys)
 
 
-def _serial_parts(decoded: str, index: dict[str, Any], root_id: str) -> list[dict[str, Any]]:
+# One card evaluation resolves the same serial's part list about a dozen times.
+# Remember the most recent serial. Callers treat the lists as read-only.
+_LAST_PARTS: tuple[str, str, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]] | None] | None = None
+
+
+@dataclass(frozen=True)
+class _WeaponParts:
+    root_id: str
+    level: int
+    elemental: bool
+    parts: list[dict[str, Any]]
+    index: dict[str, Any]
+
+    @cached_property
+    def context(self):
+        return _part_stat_context(self.parts, self.index, self.root_id)
+
+    @cached_property
+    def behavior_parts(self):
+        return _behavior_parts(self.parts, self.index)
+
+
+def _stat_root(decoded: str | _WeaponParts) -> str:
+    if isinstance(decoded, _WeaponParts):
+        return decoded.root_id
+    header = re.match(r"\s*(\d+)", decoded)
+    if not header:
+        raise ValueError("invalid decoded weapon serial")
+    return header.group(1)
+
+
+def _serial_parts(decoded: str | _WeaponParts, index: dict[str, Any], root_id: str) -> list[dict[str, Any]]:
+    if isinstance(decoded, _WeaponParts):
+        return decoded.parts
+    global _LAST_PARTS
+    last = _LAST_PARTS
+    if last is not None and last[0] == decoded and last[1] == root_id and last[2] is index:
+        return last[3]
     refs = index["part_refs"]
-    return [refs[key] for key in _serial_part_keys(decoded, root_id) if key in refs]
+    parts = [refs[key] for key in _serial_part_keys(decoded, root_id) if key in refs]
+    _LAST_PARTS = (decoded, root_id, index, parts, None)
+    return parts
 
 
-def _serial_behavior_parts(decoded: str, index: dict[str, Any], root_id: str) -> list[dict[str, Any]]:
+def _serial_behavior_parts(decoded: str | _WeaponParts, index: dict[str, Any], root_id: str) -> list[dict[str, Any]]:
+    if isinstance(decoded, _WeaponParts):
+        return decoded.behavior_parts
+    global _LAST_PARTS
     parts = _serial_parts(decoded, index, root_id)
+    # Another thread may have replaced the memo since the call above.
+    last = _LAST_PARTS
+    same = last is not None and last[3] is parts
+    if same and last[4] is not None:
+        return last[4]
+    behavior = _behavior_parts(parts, index)
+    if same:
+        _LAST_PARTS = (*last[:4], behavior)
+    return behavior
+
+
+def _behavior_parts(parts: list[dict[str, Any]], index: dict[str, Any]) -> list[dict[str, Any]]:
     refs = index["part_refs"]
     forced = [refs[key] for part in parts for key in part.get("forced_behavior_part_refs", []) if key in refs]
     return parts + [part for part in forced if part not in parts]
+
+
+# Part dicts live as long as the loaded index. Index their effects by attribute
+# once so each stat lookup skips the part's unrelated effects.
+_PART_EFFECTS: dict[int, tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]] = {}
+
+
+def _part_effects(part: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Return ``(stat modifiers by attr, attribute effects by attribute)`` for a part."""
+    cached = _PART_EFFECTS.get(id(part))
+    if cached is not None and cached[0] is part:
+        return cached[1], cached[2]
+    modifiers: dict[str, list[dict[str, Any]]] = {}
+    for modifier in part.get("weapon_stat_modifiers") or ():
+        modifiers.setdefault(modifier.get("attr"), []).append(modifier)
+    effects: dict[str, list[dict[str, Any]]] = {}
+    for effect in part.get("weapon_attribute_effects") or ():
+        effects.setdefault(effect.get("attribute"), []).append(effect)
+    _PART_EFFECTS[id(part)] = (part, modifiers, effects)
+    return modifiers, effects
+
+
+# A serial's main and behavior part lists are each queried for many attributes.
+# Each entry holds (parts, per-part indexes, {(kind, attribute): rows}).
+_MERGED_EFFECTS: tuple[tuple[list[dict[str, Any]], list[Any], dict[tuple[int, str], list[Any]]], ...] = ()
+
+
+def _merged_rows(parts: list[dict[str, Any]], kind: int, attribute: str) -> list[dict[str, Any]]:
+    """Return the parts' stat modifiers (kind 0) or attribute effects (kind 1) for one attribute, in part order."""
+    global _MERGED_EFFECTS
+    for cached in _MERGED_EFFECTS:
+        if cached[0] is parts:
+            break
+    else:
+        cached = (parts, [_part_effects(part) for part in parts], {})
+        # Rebinding a tuple keeps concurrent readers on a consistent snapshot.
+        _MERGED_EFFECTS = (cached, *_MERGED_EFFECTS[:3])
+    rows = cached[2].get((kind, attribute))
+    if rows is None:
+        rows = [row for index in cached[1] for row in index[kind].get(attribute, ())]
+        cached[2][(kind, attribute)] = rows
+    return rows
 
 
 def _is_elemental_serial(decoded: str) -> bool:
@@ -136,6 +238,40 @@ def _is_elemental_serial(decoded: str) -> bool:
         for part_id in re.findall(r"\d+", token)
     ]
     return any(component in PRIMARY_ELEMENT_COMPONENTS for component in components)
+
+
+_ELEMENT_CATEGORIES = frozenset({"body_ele", "secondary_ele", "pearl_elem"})
+
+
+def stat_neutral_parts(
+    refs: Iterable[str], part_index: dict[str, Any], keys: Iterable[str] | None = None,
+) -> set[str]:
+    """Find parts that cannot change the requested card stats (all stats when ``keys`` is None)."""
+    # Element names only feed the elemental card rows. Elsewhere an element
+    # component matters only through the primary-element damage penalty.
+    elements_scored = keys is None or "elemental_dps" in keys
+    neutral = set()
+    for ref in refs:
+        part = part_index.get(ref)
+        if not part:
+            continue
+        # Forced behaviors test whether their target already appears in the
+        # serial. Keep all parts when that comparison can affect the result.
+        if part.get("forced_behavior_part_refs"):
+            return set()
+        if part.get("category") == "barrel":
+            continue
+        if ref.startswith("1:"):
+            component = ref.partition(":")[2]
+            if elements_scored or not component.isdigit() or int(component) in PRIMARY_ELEMENT_COMPONENTS:
+                continue
+        elif elements_scored and part.get("category") in _ELEMENT_CATEGORIES:
+            continue
+        if not any(part.get(field) for field in (
+            "rarity", "weapon_stat_modifiers", "weapon_attribute_effects", "weapon_base_value_refs",
+        )):
+            neutral.add(ref)
+    return neutral
 
 
 def _scaled_stat_group(
@@ -240,7 +376,7 @@ def weapon_damage(
 
 
 def weapon_damage_from_serial(
-    decoded: str,
+    decoded: str | _WeaponParts,
     index: dict[str, Any],
     *,
     elemental: bool | None = None,
@@ -248,20 +384,24 @@ def weapon_damage_from_serial(
     mode_bit: int = 1,
 ) -> float:
     """Resolve the confirmed damage inputs from a decoded serial and name index."""
-    # Local import avoids the existing bl4_functions -> resolver -> stats cycle.
-    from .bl4_functions import parse_decoded_item_header
+    if isinstance(decoded, _WeaponParts):
+        level = decoded.level
+        parts, rarity, provider, native_model, item_model = decoded.context
+        if elemental is None:
+            elemental = decoded.elemental
+    else:
+        # Local import avoids the bl4_functions -> resolver -> stats cycle.
+        from .bl4_functions import parse_decoded_item_header
 
-    header = parse_decoded_item_header(decoded)
-    if not header:
-        raise ValueError("invalid decoded weapon serial")
-    root_id = str(header["mfg_id"])
-    parts = _serial_parts(decoded, index, root_id)
-    if elemental is None:
-        elemental = _is_elemental_serial(decoded)
-
-    rarity = next((part.get("rarity") for part in parts if part.get("rarity")), None)
-    if not rarity:
-        raise ValueError("serial has no indexed rarity component")
+        header = parse_decoded_item_header(decoded)
+        if not header:
+            raise ValueError("invalid decoded weapon serial")
+        level = int(header["level"])
+        root_id = str(header["mfg_id"])
+        parts = _serial_parts(decoded, index, root_id)
+        parts, rarity, provider, native_model, item_model = _part_stat_context(parts, index, root_id)
+        if elemental is None:
+            elemental = _is_elemental_serial(decoded)
 
     barrel = next((part for part in parts if part.get("category") == "barrel"), None)
     if not barrel:
@@ -286,29 +426,25 @@ def weapon_damage_from_serial(
 
     damage_stat_groups = _stat_modifier_groups(parts, "Damage", mode_bit)
 
-    native_model = index["weapon_native_model"]
-    item_model = native_model["items"][root_id]
-    provider = item_model["stats"].removesuffix("_weapon")
     stat_multiplier = native_model["stats"]["Damage"].get("manufacturer_multipliers", {}).get(provider, 1.0)
     root_suffix = item_model["root"].rsplit("_", 1)[-1]
     type_scale = native_model["type_initializers"].get(WEAPON_TYPE_BY_ROOT_SUFFIX[root_suffix], {}).get("Damage", 1.0)
 
     scale_multipliers = []
-    for part in parts:
-        for effect in part.get("weapon_attribute_effects", []):
-            if effect.get("attribute") != "weapon_damage" or effect.get("modifier_type") != "ScaleMultiply":
-                continue
-            mode = effect.get("use_mode_bitmask")
-            if mode is not None and not int(mode) & mode_bit:
-                continue
-            value = effect.get("constant")
-            if value is None:
-                value = next((ref.get("value") for ref in effect.get("datatable_refs", []) if ref.get("value") is not None), None)
-            if value is not None:
-                scale_multipliers.append(float(value))
+    for effect in _merged_rows(parts, 1, "weapon_damage"):
+        if effect.get("modifier_type") != "ScaleMultiply":
+            continue
+        mode = effect.get("use_mode_bitmask")
+        if mode is not None and not int(mode) & mode_bit:
+            continue
+        value = effect.get("constant")
+        if value is None:
+            value = next((ref.get("value") for ref in effect.get("datatable_refs", []) if ref.get("value") is not None), None)
+        if value is not None:
+            scale_multipliers.append(float(value))
 
     return weapon_damage(
-        int(header["level"]),
+        level,
         rarity,
         barrel_scale=barrel_scale,
         damage_stat_groups=damage_stat_groups,
@@ -320,19 +456,11 @@ def weapon_damage_from_serial(
     )
 
 
-def critical_damage_from_serial(decoded: str, index: dict[str, Any]) -> int:
+def critical_damage_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> int:
     """Resolve the signed critical-damage percentage shown on the item card."""
-    header = re.match(r"\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+", decoded)
-    if not header:
+    if isinstance(decoded, str) and not re.match(r"\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+", decoded):
         raise ValueError("invalid decoded weapon serial")
-    root_id = header.group(1)
-    parts = _serial_parts(decoded, index, root_id)
-    rarity = next((part.get("rarity") for part in parts if part.get("rarity")), None)
-    if not rarity:
-        raise ValueError("serial has no indexed rarity component")
-
-    model = index["weapon_native_model"]
-    item = model["items"][root_id]
+    parts, rarity, provider, model, item = _serial_stat_context(decoded, index)
     root_suffix = item["root"].rsplit("_", 1)[-1]
     weapon_type = WEAPON_TYPE_BY_ROOT_SUFFIX[root_suffix]
     total = f32(model["type_initializers"].get(weapon_type, {}).get("CritDamage", 0.0))
@@ -350,7 +478,6 @@ def critical_damage_from_serial(decoded: str, index: dict[str, Any]) -> int:
             if value is not None:
                 total = f32(total + f32(float(value)))
 
-    provider = item["stats"].removesuffix("_weapon")
     stat = model["stats"]["CritDamage"]
     point_multiplier = stat.get("manufacturer_multipliers", {}).get(provider, 1.0)
     points = 0.0
@@ -369,12 +496,9 @@ def critical_damage_from_serial(decoded: str, index: dict[str, Any]) -> int:
     return floor(percent + 0.5) if percent >= 0 else ceil(percent - 0.5)
 
 
-def ammo_cost_from_serial(decoded: str, index: dict[str, Any]) -> int:
+def ammo_cost_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> int:
     """Return weapon_shot_cost, whose native default is one."""
-    header = re.match(r"\s*(\d+)", decoded)
-    if not header:
-        raise ValueError("invalid decoded weapon serial")
-    root_id = header.group(1)
+    root_id = _stat_root(decoded)
     value = 1.0
     for part in _serial_behavior_parts(decoded, index, root_id):
         for effect in part.get("weapon_attribute_effects", []):
@@ -390,7 +514,7 @@ def ammo_cost_from_serial(decoded: str, index: dict[str, Any]) -> int:
     return ceil(value)
 
 
-def accuracy_from_serial(decoded: str, index: dict[str, Any]) -> int:
+def accuracy_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> int:
     """Evaluate the confirmed item-card Accuracy inputs from a decoded serial."""
     parts, rarity, provider, model, item = _serial_stat_context(decoded, index)
     root_suffix = item["root"].rsplit("_", 1)[-1]
@@ -459,18 +583,33 @@ def format_damage(total_damage: float, projectiles: int = 1) -> str:
 
 
 def _serial_stat_context(
-    decoded: str, index: dict[str, Any]
+    decoded: str | _WeaponParts, index: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], str, str, dict[str, Any], dict[str, Any]]:
-    header = re.match(r"\s*(\d+)", decoded)
-    if not header:
-        raise ValueError("invalid decoded weapon serial")
-    root_id = header.group(1)
+    if isinstance(decoded, _WeaponParts):
+        return decoded.context
+    global _LAST_CONTEXT
+    root_id = _stat_root(decoded)
     parts = _serial_parts(decoded, index, root_id)
+    last = _LAST_CONTEXT
+    # The parts list identifies the serial while the parts memo holds it.
+    if last is not None and last[0] is parts and last[1] is index:
+        return last[2]
+    context = _part_stat_context(parts, index, root_id)
+    _LAST_CONTEXT = (parts, index, context)
+    return context
+
+
+def _part_stat_context(
+    parts: list[dict[str, Any]], index: dict[str, Any], root_id: str,
+) -> tuple[list[dict[str, Any]], str, str, dict[str, Any], dict[str, Any]]:
     rarity = next((part.get("rarity") for part in parts if part.get("rarity")), None)
     if not rarity:
         raise ValueError("serial has no indexed rarity component")
     item = index["weapon_native_model"]["items"][root_id]
     return parts, rarity, item["stats"].removesuffix("_weapon"), index["weapon_native_model"], item
+
+
+_LAST_CONTEXT: tuple[list[dict[str, Any]], dict[str, Any], tuple[Any, ...]] | None = None
 
 
 def _effect_value(effect: dict[str, Any], attribute_defaults: dict[str, float] | None = None) -> float | None:
@@ -510,17 +649,14 @@ def _stat_modifier_groups(
     mode_bit: int = 1,
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
     points: list[list[float]] = [[], []]
-    for part in parts:
-        for modifier in part.get("weapon_stat_modifiers", []):
-            if modifier.get("attr") != attr:
-                continue
-            mode = modifier.get("use_mode_bitmask")
-            if mode is not None and not int(mode) & mode_bit:
-                continue
-            value = _effect_value(modifier)
-            if value is not None:
-                group = int(mode is not None)
-                points[group].append(value)
+    for modifier in _merged_rows(parts, 0, attr):
+        mode = modifier.get("use_mode_bitmask")
+        if mode is not None and not int(mode) & mode_bit:
+            continue
+        value = _effect_value(modifier)
+        if value is not None:
+            group = int(mode is not None)
+            points[group].append(value)
     return tuple(points[0]), tuple(points[1])
 
 
@@ -549,19 +685,18 @@ def _last_override(
     attribute_defaults: dict[str, float] | None = None,
 ) -> float | None:
     value = None
-    for part in parts:
-        for effect in part.get("weapon_attribute_effects", []):
-            if effect.get("attribute") != attribute or effect.get("modifier_type") != "OverrideBaseValue":
-                continue
-            if not int(effect.get("use_mode_bitmask", 1)) & 1:
-                continue
-            resolved = _effect_value(effect, attribute_defaults)
-            if resolved is not None:
-                value = resolved
+    for effect in _merged_rows(parts, 1, attribute):
+        if effect.get("modifier_type") != "OverrideBaseValue":
+            continue
+        if not int(effect.get("use_mode_bitmask", 1)) & 1:
+            continue
+        resolved = _effect_value(effect, attribute_defaults)
+        if resolved is not None:
+            value = resolved
     return value
 
 
-def _fire_rate_value_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def _fire_rate_value_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     parts, rarity, provider, model, _item = _serial_stat_context(decoded, index)
     barrel = next((part for part in parts if part.get("category") == "barrel"), None)
     if not barrel:
@@ -585,15 +720,14 @@ def _fire_rate_value_from_serial(decoded: str, index: dict[str, Any]) -> float:
         rarity,
         stat.get("manufacturer_multipliers", {}).get(provider, 1.0),
     )
-    for part in parts:
-        for effect in part.get("weapon_attribute_effects", []):
-            if effect.get("attribute") != "weapon_fire_rate" or effect.get("modifier_type") != "ScaleMultiply":
-                continue
-            if not int(effect.get("use_mode_bitmask", 1)) & 1:
-                continue
-            multiplier = _effect_value(effect)
-            if multiplier is not None:
-                value = f32(value * f32(multiplier))
+    for effect in _merged_rows(parts, 1, "weapon_fire_rate"):
+        if effect.get("modifier_type") != "ScaleMultiply":
+            continue
+        if not int(effect.get("use_mode_bitmask", 1)) & 1:
+            continue
+        multiplier = _effect_value(effect)
+        if multiplier is not None:
+            value = f32(value * f32(multiplier))
     return value
 
 
@@ -601,7 +735,7 @@ def fire_rate_from_serial(decoded: str, index: dict[str, Any]) -> float:
     return display_decimal(_compare_fire_rate_value_from_serial(decoded, index))
 
 
-def _reload_time_value_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def _reload_time_value_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     parts, rarity, provider, model, _item = _serial_stat_context(decoded, index)
     base = _last_override(parts, "weapon_reload_time")
     if base is None:
@@ -618,7 +752,7 @@ def _reload_time_value_from_serial(decoded: str, index: dict[str, Any]) -> float
     )
 
 
-def _compare_reload_time_value_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def _compare_reload_time_value_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     parts, _rarity, _provider, model, _item = _serial_stat_context(decoded, index)
     value = _reload_time_value_from_serial(decoded, index)
     if not _last_override(parts, "weapon_is_single_load", model.get("attribute_defaults", {})):
@@ -626,8 +760,7 @@ def _compare_reload_time_value_from_serial(decoded: str, index: dict[str, Any]) 
     loop = _last_override(parts, "weapon_single_load_reload_loop_percent", model.get("attribute_defaults", {}))
     if loop is None:
         raise ValueError("single-load weapon has no reload-loop percent")
-    header = re.match(r"\s*(\d+)", decoded)
-    behavior_parts = _serial_behavior_parts(decoded, index, header.group(1))
+    behavior_parts = _serial_behavior_parts(decoded, index, _stat_root(decoded))
     feed = _last_override(behavior_parts, "weapon_single_feed_increment", model.get("attribute_defaults", {})) or 1.0
     max_ammo = _magazine_capacity_value_from_serial(decoded, index)
     # weapon_reload_time_single_load since build 26007962 (2026-10-26):
@@ -641,7 +774,7 @@ def reload_time_from_serial(decoded: str, index: dict[str, Any]) -> float:
     return display_decimal(_compare_reload_time_value_from_serial(decoded, index))
 
 
-def _magazine_capacity_raw_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def _magazine_capacity_raw_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     parts, rarity, provider, model, _item = _serial_stat_context(decoded, index)
     base = _last_override(parts, "weapon_max_loaded_ammo")
     if base is None:
@@ -655,22 +788,21 @@ def _magazine_capacity_raw_from_serial(decoded: str, index: dict[str, Any]) -> f
     simple: list[float] = []
     product = 1.0
     defaults = model.get("attribute_defaults", {})
-    for part in parts:
-        for effect in part.get("weapon_attribute_effects", []):
-            if effect.get("attribute") != "weapon_max_loaded_ammo" or not int(effect.get("use_mode_bitmask", 1)) & 1:
-                continue
-            value = _effect_value(effect, defaults)
-            if value is None:
-                continue
-            kind = effect.get("modifier_type") or "ScaleSimple"
-            if kind == "PreAdd":
-                pre_add = f32(pre_add + value)
-            elif kind == "PostAdd":
-                post_add = f32(post_add + value)
-            elif kind == "ScaleMultiply":
-                product = f32(product * value)
-            elif kind == "ScaleSimple":
-                simple.append(value)
+    for effect in _merged_rows(parts, 1, "weapon_max_loaded_ammo"):
+        if not int(effect.get("use_mode_bitmask", 1)) & 1:
+            continue
+        value = _effect_value(effect, defaults)
+        if value is None:
+            continue
+        kind = effect.get("modifier_type") or "ScaleSimple"
+        if kind == "PreAdd":
+            pre_add = f32(pre_add + value)
+        elif kind == "PostAdd":
+            post_add = f32(post_add + value)
+        elif kind == "ScaleMultiply":
+            product = f32(product * value)
+        elif kind == "ScaleSimple":
+            simple.append(value)
 
     stat = model["stats"]["MagSize"]
     value = _scaled_stat_from_parts(
@@ -687,7 +819,7 @@ def _magazine_capacity_raw_from_serial(decoded: str, index: dict[str, Any]) -> f
     return f32(f32(value * scale) + post_add)
 
 
-def _magazine_capacity_value_from_serial(decoded: str, index: dict[str, Any]) -> int:
+def _magazine_capacity_value_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> int:
     return ceil(_magazine_capacity_raw_from_serial(decoded, index))
 
 
@@ -728,7 +860,7 @@ def _attribute_effect_ratio(
     return f32(product * ((1.0 + positive) / (1.0 - negative)) * (1.0 + pre_add) + post_add)
 
 
-def ads_time_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def ads_time_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     """Return the verified primary-mode ZoomDuration BaseValue in seconds."""
     parts, rarity, provider, model, item = _serial_stat_context(decoded, index)
     weapon_type = WEAPON_TYPE_BY_ROOT_SUFFIX[item["root"].rsplit("_", 1)[-1]]
@@ -752,7 +884,7 @@ def ads_time_from_serial(decoded: str, index: dict[str, Any]) -> float:
     return f32(f32(base) * ratio)
 
 
-def equip_time_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def equip_time_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     """Return held AWeapon.EquipTime BaseValue, excluding character buffs."""
     parts, _rarity, _provider, model, item = _serial_stat_context(decoded, index)
     weapon_type = WEAPON_TYPE_BY_ROOT_SUFFIX[item["root"].rsplit("_", 1)[-1]]
@@ -781,10 +913,9 @@ def weapon_dps(
     return f32(numerator / denominator)
 
 
-def _compare_fire_rate_value_from_serial(decoded: str, index: dict[str, Any]) -> float:
-    header = re.match(r"\s*(\d+)", decoded)
+def _compare_fire_rate_value_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     model = index["weapon_native_model"]
-    parts = _serial_behavior_parts(decoded, index, header.group(1))
+    parts = _serial_behavior_parts(decoded, index, _stat_root(decoded))
     defaults = model.get("attribute_defaults", {})
     fire_rate_value = _fire_rate_value_from_serial(decoded, index)
     burst_count = _last_override(parts, "weapon_auto_burst_count", defaults) or 1.0
@@ -795,19 +926,16 @@ def _compare_fire_rate_value_from_serial(decoded: str, index: dict[str, Any]) ->
     return f32(count / f32(f32(count / f32(fire_rate_value)) + f32(burst_delay)))
 
 
-def _compare_charge_time_from_serial(decoded: str, index: dict[str, Any]) -> float:
-    header = re.match(r"\s*(\d+)", decoded)
+def _compare_charge_time_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     parts, rarity, provider, model, _item = _serial_stat_context(decoded, index)
-    behavior_parts = _serial_behavior_parts(decoded, index, header.group(1))
+    behavior_parts = _serial_behavior_parts(decoded, index, _stat_root(decoded))
     defaults = model.get("attribute_defaults", {})
     charge_time = _last_override(behavior_parts, "weapon_charge_time", defaults)
     if charge_time is None:
         if any(
-            effect.get("attribute") == "weapon_charge_time"
-            and effect.get("modifier_type") == "OverrideBaseValue"
+            effect.get("modifier_type") == "OverrideBaseValue"
             and int(effect.get("use_mode_bitmask", 1)) & 1
-            for part in behavior_parts
-            for effect in part.get("weapon_attribute_effects", [])
+            for effect in _merged_rows(behavior_parts, 1, "weapon_charge_time")
         ):
             raise ValueError("charge behavior has an unresolved charge time")
         return 0.0
@@ -828,11 +956,17 @@ def _compare_charge_time_from_serial(decoded: str, index: dict[str, Any]) -> flo
     )
 
 
-def _compare_shots_per_mag_from_serial(decoded: str, index: dict[str, Any]) -> float:
-    return f32(f32(_magazine_capacity_raw_from_serial(decoded, index)) / f32(ammo_cost_from_serial(decoded, index)))
+def _compare_shots_per_mag_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
+    return _shots_per_magazine(
+        _magazine_capacity_raw_from_serial(decoded, index), ammo_cost_from_serial(decoded, index),
+    )
 
 
-def weapon_dps_from_serial(decoded: str, index: dict[str, Any]) -> float:
+def _shots_per_magazine(capacity: float, ammo_cost: int) -> float:
+    return f32(f32(capacity) / f32(ammo_cost))
+
+
+def weapon_dps_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> float:
     return weapon_dps(
         weapon_damage_from_serial(decoded, index),
         _compare_shots_per_mag_from_serial(decoded, index),
@@ -842,7 +976,7 @@ def weapon_dps_from_serial(decoded: str, index: dict[str, Any]) -> float:
     )
 
 
-def splash_radius_from_serial(decoded: str, index: dict[str, Any]) -> int | None:
+def splash_radius_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> int | None:
     """Return the primary-mode splash radius in centimeters, or None when absent."""
     parts, rarity, provider, model, _item = _serial_stat_context(decoded, index)
     attribute_defaults = model.get("attribute_defaults", {})
@@ -886,12 +1020,9 @@ def _part_element_names(part: dict[str, Any]) -> list[str]:
     return [element for _, element in sorted((name.find(element), element) for element in ELEMENT_NAMES if element in name)]
 
 
-def weapon_elements_from_serial(decoded: str, index: dict[str, Any]) -> tuple[str, str]:
+def weapon_elements_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> tuple[str, str]:
     """Return the primary and mode-02 elements, honoring pearl overrides."""
-    header = re.match(r"\s*(\d+)", decoded)
-    if not header:
-        raise ValueError("invalid decoded weapon serial")
-    parts = _serial_parts(decoded, index, header.group(1))
+    parts = _serial_parts(decoded, index, _stat_root(decoded))
     primary = ""
     secondary = ""
     pearl: str | None = None
@@ -1012,7 +1143,7 @@ def _status_attribute_value(
     return f32(value * _attribute_effect_ratio(effects, attribute, model.get("attribute_defaults", {}), mode_bit))
 
 
-def weapon_element_card_stats_from_serial(decoded: str, index: dict[str, Any]) -> dict[str, Any]:
+def weapon_element_card_stats_from_serial(decoded: str | _WeaponParts, index: dict[str, Any]) -> dict[str, Any]:
     """Resolve the primary and mode-02 elemental rows shown on a weapon card."""
     parts, rarity, provider, model, item = _serial_stat_context(decoded, index)
     weapon_type = WEAPON_TYPE_BY_ROOT_SUFFIX[item["root"].rsplit("_", 1)[-1]]
@@ -1039,48 +1170,94 @@ def weapon_element_card_stats_from_serial(decoded: str, index: dict[str, Any]) -
     return stats
 
 
-def weapon_card_stats_from_serial(decoded: str, index: dict[str, Any]) -> dict[str, Any]:
+def weapon_card_stats_from_serial(
+    decoded: str, index: dict[str, Any], *, keys: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Return every verified primary-mode item-card stat that can be resolved."""
+    return _weapon_card_stats(decoded, index, keys)
+
+
+def weapon_card_stats_from_parts(
+    root_id: str, level: int, refs: tuple[str, ...], index: dict[str, Any], *, keys: frozenset[str],
+) -> dict[str, Any]:
+    """Compute ranking stats directly from ordered, canonical part references."""
+    part_index = index["part_refs"]
+    parts = [part_index[ref] for ref in refs if ref in part_index]
+    elemental = root_id != "1" and any(ref in _PRIMARY_ELEMENT_REFS for ref in refs)
+    return _weapon_card_stats(_WeaponParts(root_id, level, elemental, parts, index), index, keys)
+
+
+def _weapon_card_stats(
+    decoded: str | _WeaponParts, index: dict[str, Any], keys: frozenset[str] | None,
+) -> dict[str, Any]:
     parts, _rarity, _provider, _model, _item = _serial_stat_context(decoded, index)
     barrel = next((part for part in parts if part.get("category") == "barrel"), {})
-    projectiles = floor(
-        next(
-            (
-                float(ref["values"]["projectilespershot_value"])
-                for ref in barrel.get("weapon_base_value_refs", [])
-                if ref.get("values", {}).get("projectilespershot_value") is not None
-            ),
-            1.0,
-        )
-        + 0.5
+    native_projectiles = next(
+        (
+            float(ref["values"]["projectilespershot_value"])
+            for ref in barrel.get("weapon_base_value_refs", [])
+            if ref.get("values", {}).get("projectilespershot_value") is not None
+        ),
+        1.0,
     )
+    projectiles = floor(native_projectiles + 0.5)
+    if keys is not None and len(keys) == 1 and "dps" in keys:
+        try:
+            return {"dps": floor(weapon_dps_from_serial(decoded, index) + 0.5)}
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+            return {}
+
+    # The card and comparison DPS use the same raw values. Resolve each lazily
+    # so a missing DPS input does not hide other available card stats.
+    @cache
+    def raw(resolver):
+        return resolver(decoded, index)
+
+    @cache
+    def single_damage() -> float:
+        return weapon_damage_from_serial(decoded, index, projectiles=1.0)
+
+    def damage(projectile_count: float) -> float:
+        # weapon_damage applies the projectile count as its final f32 multiply.
+        return f32(single_damage() * f32(projectile_count))
+
+    def dps():
+        return floor(weapon_dps(
+            damage(native_projectiles),
+            _shots_per_magazine(raw(_magazine_capacity_raw_from_serial), raw(ammo_cost_from_serial)),
+            raw(_compare_fire_rate_value_from_serial),
+            raw(_compare_reload_time_value_from_serial),
+            raw(_compare_charge_time_from_serial),
+        ) + 0.5)
+
     resolvers = {
-        "dps": lambda serial, data: floor(weapon_dps_from_serial(serial, data) + 0.5),
-        "accuracy": accuracy_from_serial,
-        "fire_rate": fire_rate_from_serial,
-        "reload_time": reload_time_from_serial,
-        "magazine": magazine_capacity_from_serial,
-        "critical_damage": critical_damage_from_serial,
-        "ammo_cost": ammo_cost_from_serial,
-        "splash_radius": splash_radius_from_serial,
-        "ads_time": ads_time_from_serial,
-        "equip_time": equip_time_from_serial,
+        "dps": dps,
+        "accuracy": lambda: raw(accuracy_from_serial),
+        "fire_rate": lambda: display_decimal(raw(_compare_fire_rate_value_from_serial)),
+        "reload_time": lambda: display_decimal(raw(_compare_reload_time_value_from_serial)),
+        "magazine": lambda: ceil(raw(_magazine_capacity_raw_from_serial)),
+        "critical_damage": lambda: raw(critical_damage_from_serial),
+        "ammo_cost": lambda: raw(ammo_cost_from_serial),
+        "splash_radius": lambda: raw(splash_radius_from_serial),
+        "ads_time": lambda: raw(ads_time_from_serial),
+        "equip_time": lambda: raw(equip_time_from_serial),
     }
     stats: dict[str, Any] = {}
-    try:
-        stats["damage"] = format_damage(
-            weapon_damage_from_serial(decoded, index, projectiles=projectiles),
-            projectiles,
-        )
-    except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
-        pass
-    for key, resolver in resolvers.items():
+    if keys is None or "damage" in keys:
         try:
-            stats[key] = resolver(decoded, index)
+            stats["damage"] = format_damage(damage(projectiles), projectiles)
         except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
             pass
-    try:
-        stats.update(weapon_element_card_stats_from_serial(decoded, index))
-    except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
-        pass
+    for key, resolver in resolvers.items():
+        if keys is not None and key not in keys:
+            continue
+        try:
+            stats[key] = resolver()
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+            pass
+    if keys is None or "elemental_dps" in keys:
+        try:
+            stats.update(weapon_element_card_stats_from_serial(decoded, index))
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+            pass
     return stats

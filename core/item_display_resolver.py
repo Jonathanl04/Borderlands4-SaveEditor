@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from functools import lru_cache
 from html import escape
-from typing import Any
+from typing import Any, Iterable
 
 from . import equipment_display_stats, game_text, resource_loader, scaled_stats, ui_text, weapon_display_stats
 from .weapon_generation_logic import evaluate_group_selection
@@ -2826,11 +2826,24 @@ def _csv_fallback_name(item_id: int, ids: list[str], item_type: str, lang: str) 
     return "", "", ""
 
 
-def resolve_weapon_stats(decoded_full: str) -> dict[str, Any]:
+def resolve_weapon_stats(decoded_full: str, *, keys: frozenset[str] | None = None) -> dict[str, Any]:
     try:
-        return weapon_display_stats.weapon_card_stats_from_serial(decoded_full, _item_index())
+        return weapon_display_stats.weapon_card_stats_from_serial(decoded_full, _item_index(), keys=keys)
     except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         return {}
+
+
+def resolve_weapon_stats_from_parts(
+    root_id: str, level: int, refs: tuple[str, ...], *, keys: frozenset[str],
+) -> dict[str, Any]:
+    try:
+        return weapon_display_stats.weapon_card_stats_from_parts(root_id, level, refs, _item_index(), keys=keys)
+    except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return {}
+
+
+def weapon_stat_neutral_parts(refs: Iterable[str], keys: Iterable[str] | None = None) -> set[str]:
+    return weapon_display_stats.stat_neutral_parts(refs, _item_index().get("part_refs") or {}, keys)
 
 
 def resolve_equipment_stats(decoded_full: str, item_type: str) -> dict[str, Any]:

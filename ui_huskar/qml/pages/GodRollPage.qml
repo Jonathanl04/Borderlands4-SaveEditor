@@ -298,6 +298,14 @@ Item {
                     }
                     HusText {
                         Layout.columnSpan: 4
+                        visible: !vmGodRoll.searching && text !== ""
+                        text: vmGodRoll.combinationCountText
+                        color: HusTheme.Primary.colorTextSecondary
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    HusText {
+                        Layout.columnSpan: 4
                         text: vmGodRoll.statusText
                         color: HusTheme.Primary.colorTextSecondary
                         wrapMode: Text.Wrap

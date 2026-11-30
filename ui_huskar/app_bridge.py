@@ -878,6 +878,9 @@ class AppBridge(QObject):
     # ------------------------------------------------------------------
     def shutdown(self) -> None:
         """应用退出前：live 模式先退出；有未保存修改时补写 .recover。"""
+        god_roll = self._vms.get("god_roll")
+        if god_roll is not None:
+            god_roll.shutdown()
         if self.live.active and not self.live.any_busy():
             self.live.exit()
         if self.controller.dirty and self.controller.yaml_obj is not None:

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Any
 
-from PyQt6.QtCore import QObject, QThread, pyqtProperty, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QThread, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
 
 from core import game_text, item_display_resolver, lookup, resource_loader, serial_inspect
 from core.weapon_optimizer import AUTO, ELEMENT_GROUPS, NONE, GodRollRequest, WeaponGodRollOptimizer
@@ -62,11 +63,31 @@ class _GodRollWorker(QThread):
                 language=self.language,
                 cancelled=self._cancel.is_set,
                 progress=self.progress.emit,
+                parallel=True,
             )
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
             return
         self.completed.emit(result)
+
+
+class _CombinationCountWorker(QThread):
+    def __init__(self, optimizer, request: GodRollRequest, parent=None):
+        super().__init__(parent)
+        self.optimizer = optimizer
+        self.request = request
+        self.count: int | None = None
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            self.count = self.optimizer.combination_count(self.request, cancelled=self._cancel.is_set)
+        except (KeyError, ValueError):
+            # The selected restrictions may be incompatible.
+            return
 
 
 @register("god_roll", "GodRollPage.qml")
@@ -75,6 +96,7 @@ class GodRollViewModel(PageViewModel):
 
     dataChanged = pyqtSignal()
     resultsChanged = pyqtSignal()
+    combinationCountChanged = pyqtSignal()
 
     def __init__(self, app, parent=None):
         super().__init__(app, parent)
@@ -121,6 +143,16 @@ class GodRollViewModel(PageViewModel):
         self._catalog_name_cache: dict[tuple[str, str], str] = {}
         self._load_lang_data()
         self._status = self._text("idle")
+        self._count_request: GodRollRequest | None = None
+        self._count_worker: _CombinationCountWorker | None = None
+        self._combination_count: int | None = None
+        self._count_pending = False
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.setInterval(100)
+        self._count_timer.timeout.connect(self._start_combination_count)
+        self.dataChanged.connect(self._schedule_combination_count)
+        self._schedule_combination_count()
 
     # ------------------------------------------------------------------ #
     # 本地化
@@ -147,6 +179,7 @@ class GodRollViewModel(PageViewModel):
             self._status = self._text("idle")
         self._render_last_results()
         self.dataChanged.emit()
+        self.combinationCountChanged.emit()
 
     @staticmethod
     def _humanize(value):
@@ -482,7 +515,10 @@ class GodRollViewModel(PageViewModel):
     # -- 运行 --------------------------------------------------------------- #
     @pyqtProperty(list, notify=dataChanged)
     def effortOptions(self) -> list[dict[str, str]]:
-        return [{"label": self._text(key), "value": key} for key in ("fast", "balanced", "deep")]
+        keys = ("fast", "balanced", "deep")
+        if self._current_mode() == "legal":
+            keys += ("full",)
+        return [{"label": self._text(key), "value": key} for key in keys]
 
     @pyqtProperty(int, notify=dataChanged)
     def effortIndex(self) -> int:
@@ -513,6 +549,17 @@ class GodRollViewModel(PageViewModel):
     def statusText(self) -> str:
         return self._status
 
+    @pyqtProperty(str, notify=combinationCountChanged)
+    def combinationCountText(self) -> str:
+        if self._count_request is None:
+            return ""
+        if self._count_pending:
+            return self._text("counting")
+        if self._combination_count is None:
+            return self._text("combination_count_unavailable")
+        key = "combination_count" if self._count_request.mode == "legal" else "combination_count_upper"
+        return self._text(key).format(count=f"{self._combination_count:,}")
+
     # -- 结果 --------------------------------------------------------------- #
     @pyqtProperty(bool, notify=resultsChanged)
     def resultsVisible(self) -> bool:
@@ -536,14 +583,16 @@ class GodRollViewModel(PageViewModel):
             frontier=meta.get("exact_examined", meta.get("attempted", 0)),
             elapsed=float(meta.get("elapsed") or 0),
         )
+        if not results:
+            text = self._text("no_results")
         if meta.get("cancelled"):
             text = self._text("cancelled") + " " + text
         if not results:
-            text = self._text("no_results")
+            return text
         scope = self._text("results_scope_exact" if meta.get("complete") else "results_scope").format(
             mode=self._text(str(meta.get("mode") or "legal")),
             barrel=str(meta.get("barrel") or "—"),
-            count=int(meta.get("top_n") or len(results)),
+            count=len(results),
             profile=self._text(f"score_profile_{meta.get('score_profile') or 'sustained_dps'}"),
         )
         return f"{text}\n{scope}"
@@ -629,6 +678,8 @@ class GodRollViewModel(PageViewModel):
         if not 0 <= index < len(self.modeOptions):
             return
         self._mode_index = index
+        if self._effort_index >= len(self.effortOptions):
+            self._effort_index = 2
         self._refresh_options()
 
     @pyqtSlot(int)
@@ -756,7 +807,8 @@ class GodRollViewModel(PageViewModel):
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._worker_finished)
         self._worker = worker
-        self._status = self._text("running").format(attempted=0, accepted=0, best="—")
+        self._status = (self._text("counting") if request.full_search else
+                        self._text("running").format(attempted=0, accepted=0, best="—"))
         self.dataChanged.emit()
         worker.start()
 
@@ -765,6 +817,15 @@ class GodRollViewModel(PageViewModel):
         if self._worker is not None:
             self._worker.cancel()
             self.dataChanged.emit()
+
+    def shutdown(self) -> None:
+        self._count_timer.stop()
+        if self._count_worker is not None:
+            self._count_worker.cancel()
+            self._count_worker.wait()
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait()
 
     @pyqtSlot(int)
     def setResultIndex(self, index: int) -> None:
@@ -923,14 +984,13 @@ class GodRollViewModel(PageViewModel):
                 "maximum": maximum,
             })
 
-    def _build_request(self) -> GodRollRequest:
+    def _part_request(self) -> GodRollRequest:
         root_id, composition_ref = self._current_weapon()
-        samples, seconds = _EFFORTS[self.effortOptions[self._effort_index]["value"]]
+        mode = self._current_mode()
         return GodRollRequest(
             root_id=str(root_id),
             composition_ref=str(composition_ref),
-            level=int(self._level),
-            mode=self._current_mode(),
+            mode=mode,
             fixed_barrel_ref=self._current_barrel(),
             torgue_mode=str(self.torgueOptions[self._torgue_index]["value"]
                             if self.torgueOptions else "any"),
@@ -938,17 +998,68 @@ class GodRollViewModel(PageViewModel):
             secondary_element_ref=self._current_element("secondaryElementOptions", self._secondary_index),
             pearl_element_ref=self._current_element("pearlElementOptions", self._pearl_index),
             allow_illegal_elements=self._force_element,
-            group_limits=dict(self._group_limits),
-            top_n=int(self._top_n),
-            max_samples=samples,
-            time_limit=seconds,
-            score_profile=self.profileOptions[self._profile_index]["value"],
+            group_limits=dict(self._group_limits) if mode == "unrestricted" else {},
         )
+
+    def _build_request(self) -> GodRollRequest:
+        effort = self.effortOptions[self._effort_index]["value"]
+        budget = {}
+        if effort != "full":
+            samples, seconds = _EFFORTS[effort]
+            budget = {"max_samples": samples, "time_limit": seconds}
+        return replace(
+            self._part_request(),
+            level=int(self._level),
+            top_n=int(self._top_n),
+            score_profile=self.profileOptions[self._profile_index]["value"],
+            full_search=effort == "full",
+            **budget,
+        )
+
+    def _schedule_combination_count(self) -> None:
+        if self.searching:
+            return
+        request = None if self.liveMode or not self._current_weapon() else self._part_request()
+        if request == self._count_request:
+            return
+        self._count_request = request
+        self._combination_count = None
+        self._count_pending = request is not None
+        self._count_timer.stop()
+        if self._count_worker is not None:
+            self._count_worker.cancel()
+        if request is not None:
+            self._count_timer.start()
+        self.combinationCountChanged.emit()
+
+    def _start_combination_count(self) -> None:
+        if self._count_worker is not None or self._count_request is None:
+            return
+        worker = _CombinationCountWorker(self.optimizer, self._count_request, self)
+        self._count_worker = worker
+        worker.finished.connect(self._combination_count_finished)
+        worker.start()
+
+    def _combination_count_finished(self) -> None:
+        worker = self.sender()
+        self._count_worker = None
+        if worker.request is self._count_request:
+            self._combination_count = worker.count
+            self._count_pending = False
+            self.combinationCountChanged.emit()
+        elif self._count_request is not None and not self._count_timer.isActive():
+            self._count_timer.start()
+        worker.deleteLater()
 
     def _on_progress(self, row: dict) -> None:
         best = float(row.get("best_score") or row.get("best_dps") or 0)
-        self._status = self._text("running").format(
-            attempted=row.get("attempted", 0), accepted=row.get("accepted", 0), best=f"{best:.2f}")
+        total = row.get("total")
+        if total is not None:
+            self._status = self._text("running_full").format(
+                checked=f"{row['exact_examined']:,}", total=f"{total:,}", best=f"{best:.2f}")
+        else:
+            self._status = self._text("running").format(
+                attempted=row.get("attempted", 0), accepted=row.get("accepted", 0), best=f"{best:.2f}")
         self.dataChanged.emit()
 
     def _on_completed(self, result: dict) -> None:
@@ -964,7 +1075,6 @@ class GodRollViewModel(PageViewModel):
             "score_profile": str(result.get("score_profile")
                                  or self.profileOptions[self._profile_index]["value"]),
             "barrel": self.barrelOptions[self._barrel_index]["label"] if self.barrelOptions else "—",
-            "top_n": self._top_n,
         }
         self._result_index = 0 if self._raw_results else -1
         self._results_visible = True

@@ -5,6 +5,11 @@ import os
 import sys
 from pathlib import Path
 
+if __name__ == "__main__":
+    from multiprocessing import freeze_support
+
+    freeze_support()
+
 # Force UTF-8 stdio so bilingual log prints don't crash a frozen Windows build
 # (cp1252 can't encode Chinese). A windowed exe has no stdout/stderr at all, so
 # route those to the null device.

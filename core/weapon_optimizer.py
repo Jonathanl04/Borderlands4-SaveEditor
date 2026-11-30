@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import copy
 import heapq
+import os
 import random
 import re
 import time
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
+from functools import lru_cache, partial
+from itertools import chain, islice
+from math import perm, prod
+from multiprocessing import get_context
 from typing import Any, Callable, Iterable, Mapping
 
 from core import b_encoder, game_text, item_display_resolver
@@ -46,6 +54,7 @@ class GodRollRequest:
     time_limit: float = 8.0
     seed: int | None = None
     score_profile: str = "sustained_dps"
+    full_search: bool = False
 
 
 SCORE_PROFILES = {
@@ -115,13 +124,7 @@ def _target_counts(rule: Mapping[str, Any]) -> tuple[int, ...]:
 
 
 class WeaponGodRollOptimizer:
-    """Budgeted Top-K weapon optimizer using the editor's verified rules/evaluator.
-
-    The search is deliberately anytime: every returned candidate is fully encoded,
-    scored, and classified, while ``complete`` remains false until a future exact
-    branch-and-bound pass proves the full frontier.  This avoids pretending a raw
-    10^12+ Cartesian product was exhausted.
-    """
+    """Rank weapon builds by enumerating legal choices or sampling cross-manufacturer builds."""
 
     def __init__(self, item_index: Mapping[str, Any]):
         self.index = dict(item_index or {})
@@ -785,12 +788,12 @@ class WeaponGodRollOptimizer:
         if mode not in TORGUE_TAGS:
             return True
         refs = [str(composition_ref), *map(str, composition.get("forced_part_refs", ())), *map(str, selected)]
-        tags = set().union(*(self._part_semantic_tags(ref) for ref in refs)) if refs else set()
+        tags, required = self._torgue_requirement(root_id, mode)
+        return any(tags & self._part_semantic_tags(ref) for ref in refs) == required
+
+    def _torgue_requirement(self, root_id: str, mode: str) -> tuple[frozenset[str], bool]:
         native_torgue = str(self.weapons[str(root_id)].get("manufacturer") or "").casefold() == "torgue"
-        has_sticky = bool(tags & TORGUE_TAGS["sticky"])
-        if native_torgue:
-            return has_sticky if mode == "sticky" else not has_sticky
-        return bool(tags & TORGUE_TAGS[mode])
+        return TORGUE_TAGS["sticky" if native_torgue else mode], not (native_torgue and mode == "impact")
 
     def _sample_parts(
         self,
@@ -936,7 +939,11 @@ class WeaponGodRollOptimizer:
         composition: Mapping[str, Any],
         fixed_required: Mapping[str, set[str]],
         should_stop: Callable[[], bool],
+        report_total: Callable[[int], None] | None = None,
+        *,
+        count_only: bool = False,
     ):
+        """Walk every legal build, including builds that tie on score."""
         weapon = self.weapons[str(request.root_id)]
         groups = {str(group).casefold(): rule for group, rule in (composition.get("groups") or {}).items()}
         ordered = _unique(str(group).casefold() for group in weapon.get("part_types", ()))
@@ -946,25 +953,148 @@ class WeaponGodRollOptimizer:
             (frozenset(str(tag).casefold() for tag in rule.get("tags", ())), int(rule.get("max", 1)))
             for rule in composition.get("tag_rules", ())
         ]
-        active = frozenset(str(tag).casefold() for tag in composition.get("base_tags", ()))
+        base_tags = frozenset(str(tag).casefold() for tag in composition.get("base_tags", ()))
+        group_tags = [
+            [self._part_selection_tags(ref) for ref in groups[group].get("allowed_part_refs", ())]
+            for group in ordered
+        ]
+        # A part whose requirements no base tag or part can add is never picked,
+        # so its conditions cannot tell two builds apart.
+        addable = base_tags.union(*(row["adds"] for rows in group_tags for row in rows))
+        # Only keep tags which can affect the current group or a later group.
+        relevant_tags = [frozenset()] * (len(ordered) + 1)
+        for index in range(len(ordered) - 1, -1, -1):
+            relevant_tags[index] = relevant_tags[index + 1].union(
+                *(row["requires"] | row["excludes"] for row in group_tags[index] if row["requires"] <= addable)
+            )
+        active = base_tags & relevant_tags[0]
         counts = tuple(0 for _ in tag_rules)
+        torgue_refs: set[str] = set()
+        has_torgue = False
+        required_torgue = None
+        if request.torgue_mode in TORGUE_TAGS:
+            tags, required_torgue = self._torgue_requirement(request.root_id, request.torgue_mode)
+            inherited = (request.composition_ref, *composition.get("forced_part_refs", ()))
+            has_torgue = any(tags & self._part_semantic_tags(ref) for ref in inherited)
+            if not has_torgue:
+                torgue_refs = {
+                    ref for rule in groups.values() for ref in rule.get("allowed_part_refs", ())
+                    if tags & self._part_semantic_tags(ref)
+                }
 
-        def walk(index: int, active_now: frozenset[str], counts_now: tuple[int, ...], selected: tuple[str, ...]):
+        @lru_cache(maxsize=4096)
+        def choices(index: int, active_now: frozenset[str], counts_now: tuple[int, ...]):
+            group = ordered[index]
+            required = frozenset(fixed_required.get(group, ()))
+            return tuple(
+                (picked, next_active & relevant_tags[index + 1], next_counts,
+                 not torgue_refs.isdisjoint(picked))
+                for picked, next_active, next_counts in self._enumerate_group_choices(
+                    groups[group], active_now, tag_rules, counts_now, required, should_stop,
+                )
+            )
+
+        if report_total is not None:
+            @lru_cache(maxsize=32768)
+            def count(index: int, active_now: frozenset[str], counts_now: tuple[int, ...], found: bool) -> int:
+                if should_stop() or (found and required_torgue is False):
+                    return 0
+                if index == len(ordered):
+                    return int(required_torgue is None or found == required_torgue)
+                states = Counter(
+                    (tags, counts, found or matched)
+                    for _, tags, counts, matched in choices(index, active_now, counts_now)
+                )
+                return sum(
+                    quantity * count(index + 1, tags, counts, found_next)
+                    for (tags, counts, found_next), quantity in states.items()
+                )
+
+            total = count(0, active, counts, has_torgue)
+            count.cache_clear()
             if should_stop():
                 return
-            if index >= len(ordered):
-                yield list(selected)
+            report_total(total)
+        if count_only:
+            return
+
+        def walk(
+            index: int, active_now: frozenset[str], counts_now: tuple[int, ...],
+            selected: tuple[str, ...], found: bool,
+        ):
+            if should_stop() or (found and required_torgue is False):
                 return
-            group = ordered[index]
-            required = frozenset(fixed_required.get(group, set()))
-            for picked, next_active, next_counts in self._enumerate_group_choices(
-                groups[group], active_now, tag_rules, counts_now, required, should_stop
-            ):
+            if index >= len(ordered):
+                if required_torgue is None or found == required_torgue:
+                    yield list(selected)
+                return
+            for picked, next_active, next_counts, matched in choices(index, active_now, counts_now):
                 if should_stop():
                     return
-                yield from walk(index + 1, next_active, next_counts, (*selected, *picked))
+                yield from walk(index + 1, next_active, next_counts, (*selected, *picked), found or matched)
 
-        yield from walk(0, active, counts, ())
+        yield from walk(0, active, counts, (), has_torgue)
+
+    def combination_count(
+        self, request: GodRollRequest, *, cancelled: Callable[[], bool] | None = None,
+    ) -> int | None:
+        """Count Legal Build candidates or bound the Cross-Manufacturer sample space."""
+        if request.mode not in {"legal", "unrestricted"}:
+            raise ValueError("mode must be legal or unrestricted")
+        should_stop = cancelled if cancelled is not None else lambda: False
+        if should_stop():
+            return None
+        composition, required, forced = self._synthetic_composition(request)
+        if request.mode == "legal":
+            totals: list[int] = []
+            next(self._enumerate_legal_parts(
+                request, composition, required, should_stop, totals.append, count_only=True,
+            ), None)
+            return totals[0] if totals and not should_stop() else None
+
+        groups = composition.get("groups") or {}
+        sources: dict[str, set[str]] = {}
+        for group, rule in groups.items():
+            for ref in rule.get("allowed_part_refs", ()):
+                category = str((self.part_refs.get(ref) or {}).get("selection_group") or "").casefold()
+                sources.setdefault(category, set()).add(group)
+        forced_counts = Counter(
+            str((self.part_refs.get(ref) or {}).get("selection_group") or "").casefold() for ref in forced
+        )
+
+        def bound(excluded: set[str]) -> int:
+            sizes = []
+            for group, rule in groups.items():
+                pool = set(rule.get("allowed_part_refs", ())) - excluded - self.excluded_refs
+                mandatory = required.get(group, set())
+                if group == "barrel" and request.fixed_barrel_ref:
+                    mandatory = {request.fixed_barrel_ref}
+                if not mandatory <= pool:
+                    return 0
+                maximum = min(len(pool), int(rule.get("max", 1)))
+                minimum = max(len(mandatory), int(group == "barrel"))
+                if group in request.group_limits and sources.get(group, set()) <= {group}:
+                    minimum = max(minimum, int(request.group_limits[group][0]) - forced_counts[group])
+                # The sampler may emit any order and run out of eligible parts
+                # before it reaches its target. Count a superset of those choices.
+                sizes.append(sum(perm(len(pool), size) for size in range(minimum, maximum + 1)))
+            return prod(sizes)
+
+        total = bound(set())
+        if should_stop():
+            return None
+        if request.torgue_mode not in TORGUE_TAGS:
+            return total
+        tags, must_match = self._torgue_requirement(request.root_id, request.torgue_mode)
+        inherited = (request.composition_ref, *composition.get("forced_part_refs", ()))
+        if any(tags & self._part_semantic_tags(ref) for ref in inherited):
+            return total if must_match else 0
+        torgue_refs = {
+            ref for rule in groups.values()
+            for ref in rule.get("allowed_part_refs", ()) if tags & self._part_semantic_tags(ref)
+        }
+        without = bound(torgue_refs)
+        return total - without if must_match else without
 
     @staticmethod
     def _element_only(validation: Mapping[str, Any]) -> bool:
@@ -996,22 +1126,12 @@ class WeaponGodRollOptimizer:
     def _candidate(
         self,
         request: GodRollRequest,
-        selected: list[str],
+        final_refs: list[str],
         forced_elements: list[str],
         seed: int,
         language: str,
-        *,
-        final_refs: list[str] | None = None,
-        decoded: str | None = None,
-        stats: Mapping[str, Any] | None = None,
-        score_info: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        final_refs = list(final_refs) if final_refs is not None else self._final_refs(
-            request, selected, forced_elements
-        )
-        if final_refs is None:
-            return None
-        decoded = decoded or self._decoded(request, final_refs, seed)
+        decoded = self._decoded(request, final_refs, seed)
         validation = item_display_resolver.validate_weapon_generation(decoded)
         status = str(validation.get("status") or "unknown")
         forced_element_request = bool(forced_elements) or (
@@ -1027,13 +1147,14 @@ class WeaponGodRollOptimizer:
             return None
         if request.mode == "unrestricted" and status not in {"legal", "modified"}:
             return None
-        stats = dict(stats or item_display_resolver.resolve_weapon_stats(decoded))
+        stats = item_display_resolver.resolve_weapon_stats(decoded)
         dps = stats.get("dps")
         if dps is None:
             return None
         serial, error = b_encoder.encode_to_base85(decoded)
         if error or not serial:
             return None
+        score_info = self._score_stats(stats, request.score_profile, language)
         weapon = self.weapons[str(request.root_id)]
         composition = weapon["compositions"][str(request.composition_ref)]
         names = composition.get("name") or {}
@@ -1069,11 +1190,7 @@ class WeaponGodRollOptimizer:
         variant_bits = [value for value in (torgue_label, *important[:4]) if value]
         variant_summary = " · ".join(variant_bits)
         tooltip_lines = [name, f"DPS: {formatted.get('dps')}", status_label]
-        if score_info:
-            tooltip_lines.append(
-                f"Score ({score_info.get('profile') or request.score_profile}): "
-                f"{float(score_info.get('score') or 0):.2f}"
-            )
+        tooltip_lines.append(f"Score ({score_info['profile']}): {score_info['score']:.2f}")
         for violation in validation.get("violations", ()):
             detail = violation.get("group") or violation.get("part") or ", ".join(map(str, violation.get("parts") or ()))
             tooltip_lines.append(f"{violation.get('code')}: {detail}" if detail else str(violation.get("code")))
@@ -1102,11 +1219,11 @@ class WeaponGodRollOptimizer:
             "violations": list(validation.get("violations") or ()),
             "stats": stats,
             "formatted_stats": formatted,
-            "score_profile": str((score_info or {}).get("profile") or request.score_profile),
-            "score": float((score_info or {}).get("score") or 0.0),
-            "score_sort": float((score_info or {}).get("sort_score") or (score_info or {}).get("score") or 0.0),
-            "score_breakdown": list((score_info or {}).get("breakdown") or ()),
-            "score_warnings": list((score_info or {}).get("warnings") or ()),
+            "score_profile": score_info["profile"],
+            "score": score_info["score"],
+            "score_sort": score_info["sort_score"],
+            "score_breakdown": score_info["breakdown"],
+            "score_warnings": score_info["warnings"],
             "tooltip": "\n".join(tooltip_lines),
         }
 
@@ -1123,7 +1240,10 @@ class WeaponGodRollOptimizer:
         match = re.search(r"-?\d+(?:\.\d+)?", text)
         return float(match.group(0)) if match else None
 
-    def _score_stats(self, stats: Mapping[str, Any], profile: str, language: str = "zh-CN") -> dict[str, Any]:
+    @classmethod
+    def _score_stats(
+        cls, stats: Mapping[str, Any], profile: str, language: str = "zh-CN", *, details: bool = True,
+    ) -> dict[str, Any]:
         profile_key = str(profile or "sustained_dps")
         if profile_key not in SCORE_PROFILES:
             profile_key = "sustained_dps"
@@ -1134,16 +1254,10 @@ class WeaponGodRollOptimizer:
         weight_total = sum(float(weight) for _key, weight in spec["keys"])
         for key, weight in spec["keys"]:
             raw = stats.get(key)
-            numeric = self._numeric_stat(raw, key)
+            numeric = cls._numeric_stat(raw, key)
             reference = float(_SCORE_REFERENCES.get(key, 1.0))
             missing = numeric is None or (key in _SCORE_INVERSE_KEYS and numeric <= 0)
-            raw_display = raw
-            if raw_display is None or raw_display == "":
-                raw_display = "—"
-            elif not isinstance(raw_display, str) or "x" not in str(raw_display).lower():
-                raw_display = item_display_resolver.format_weapon_stat(key, numeric, language) or str(raw_display)
             if missing:
-                warnings.append(key)
                 normalized = 0.0
                 contribution = 0.0
             else:
@@ -1151,6 +1265,15 @@ class WeaponGodRollOptimizer:
                 normalized = (1.0 / (1.0 + ratio)) if key in _SCORE_INVERSE_KEYS else (ratio / (1.0 + ratio))
                 contribution = normalized * float(weight) * 100.0
                 weighted_total += contribution
+            if not details:
+                continue
+            if missing:
+                warnings.append(key)
+            raw_display = raw
+            if raw_display is None or raw_display == "":
+                raw_display = "—"
+            elif not isinstance(raw_display, str) or "x" not in str(raw_display).lower():
+                raw_display = item_display_resolver.format_weapon_stat(key, numeric, language) or str(raw_display)
             breakdown.append({
                 "key": key,
                 "raw": numeric,
@@ -1161,6 +1284,8 @@ class WeaponGodRollOptimizer:
                 "missing": missing,
             })
         score = weighted_total / weight_total if weight_total else 0.0
+        if not details:
+            return {"sort_score": score}
         if warnings:
             warnings = [f"missing:{key}" for key in warnings]
         return {
@@ -1177,13 +1302,20 @@ class WeaponGodRollOptimizer:
         selected: Iterable[str],
         forced_elements: Iterable[str],
     ) -> list[str] | None:
-        final_refs = [ref for ref in selected if str((self.part_refs.get(ref) or {}).get("selection_group") or "").casefold() not in {
+        excluded_groups = {
             group for group, selection in {
                 "body_ele": request.base_element_ref,
                 "secondary_ele": request.secondary_element_ref,
                 "pearl_elem": request.pearl_element_ref,
             }.items() if selection == NONE
-        }]
+        }
+        final_refs = list(selected)
+        if excluded_groups:
+            final_refs = [
+                ref for ref in final_refs
+                if str((self.part_refs.get(ref) or {}).get("selection_group") or "").casefold()
+                not in excluded_groups
+            ]
         final_refs.extend(forced_elements)
         if request.mode == "unrestricted" and request.group_limits:
             counts: dict[str, int] = {}
@@ -1204,10 +1336,14 @@ class WeaponGodRollOptimizer:
         language: str = "zh-CN",
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[dict[str, Any]], None] | None = None,
+        parallel: bool = False,
     ) -> dict[str, Any]:
         if request.mode not in {"legal", "unrestricted"}:
             raise ValueError("mode must be legal or unrestricted")
-        if str(request.score_profile or "sustained_dps") not in SCORE_PROFILES:
+        if request.full_search and request.mode != "legal":
+            raise ValueError("full search requires Legal Build mode")
+        profile = str(request.score_profile or "sustained_dps")
+        if profile not in SCORE_PROFILES:
             raise ValueError("unknown score profile")
         if str(request.root_id) not in self.weapons:
             raise ValueError("unknown weapon root")
@@ -1235,54 +1371,97 @@ class WeaponGodRollOptimizer:
         max_samples = max(1, int(request.max_samples))
         top_n = max(1, min(50, int(request.top_n)))
         heap: list[tuple[float, int, dict[str, Any]]] = []
-        seen: set[tuple[str, ...]] = set()
+        seen: set[tuple[str, ...]] | None = set()
+        if request.full_search and NONE not in (
+            request.base_element_ref, request.secondary_element_ref, request.pearl_element_ref,
+        ):
+            # A full traversal of disjoint part groups already yields unique builds.
+            # Avoid retaining a tuple for every combination in a large search.
+            group_refs = [
+                set(rule.get("allowed_part_refs", ())) for rule in composition.get("groups", {}).values()
+            ]
+            if sum(map(len, group_refs)) == len(set().union(*group_refs)):
+                seen = None
         attempted = accepted = rejected = 0
         exact_examined = 0
+        total = None
+        next_report = start
+        score_keys = frozenset({"dps", *(key for key, _ in SCORE_PROFILES[profile]["keys"])})
+        requires_torgue = request.torgue_mode in TORGUE_TAGS
+        # Stat-neutral parts can share a cached score while remaining distinct builds.
+        neutral_refs: frozenset[str] = frozenset()
+        if request.mode == "legal":
+            possible_refs = {
+                ref for rule in composition.get("groups", {}).values()
+                for ref in rule.get("allowed_part_refs", ())
+            }
+            possible_refs.update((request.composition_ref, *forced_elements))
+            neutral = item_display_resolver.weapon_stat_neutral_parts(possible_refs, score_keys)
+            if requires_torgue:
+                torgue_tags = set().union(*TORGUE_TAGS.values())
+                neutral = {ref for ref in neutral if not self._part_semantic_tags(ref) & torgue_tags}
+            neutral_refs = frozenset(neutral)
+
+        rank = partial(_rank_parts, str(request.root_id), int(request.level),
+                       str(request.composition_ref), profile, score_keys)
+        local_rank = lru_cache(maxsize=16384)(rank) if neutral_refs else rank
+
+        def score_refs(refs: list[str]) -> tuple[str, ...]:
+            return tuple(ref for ref in refs if ref not in neutral_refs) if neutral_refs else tuple(refs)
 
         def stopped() -> bool:
             return (
-                attempted >= max_samples
-                or time.perf_counter() >= deadline
-                or bool(cancelled is not None and cancelled())
+                bool(cancelled is not None and cancelled())
+                or (not request.full_search and (
+                    attempted >= max_samples or time.perf_counter() >= deadline
+                ))
             )
 
-        def torgue_matches(selected: Iterable[str]) -> bool:
-            return self._torgue_matches_parts(
-                request.root_id,
-                request.composition_ref,
-                composition,
-                selected,
-                request.torgue_mode,
-            )
+        def report(*, force: bool = False) -> None:
+            nonlocal next_report
+            if progress is None:
+                return
+            now = time.perf_counter()
+            if force or now >= next_report:
+                next_report = now + 0.25
+                progress({
+                    "attempted": attempted, "accepted": accepted, "rejected": rejected,
+                    "exact_examined": exact_examined, "total": total,
+                    "best_dps": max(
+                        (float(self._numeric_stat(item[2].get("stats", {}).get("dps"), "dps") or 0.0) for item in heap),
+                        default=0.0,
+                    ),
+                    "best_score": max((item[0] for item in heap), default=0.0),
+                    "elapsed": now - start,
+                })
 
-        def consider(selected: list[str]) -> None:
+        def set_total(count: int) -> None:
+            nonlocal total
+            total = count
+            report(force=True)
+
+        def prepare(selected: list[str]) -> tuple[list[str], int] | None:
+            final_refs = self._final_refs(request, selected, forced_elements)
+            if final_refs is None:
+                return None
+            if seen is not None:
+                build_key = tuple(final_refs)
+                if build_key in seen:
+                    return None
+                seen.add(build_key)
+            return final_refs, rng.randint(100, 9999)
+
+        def record(build: tuple[list[str], int] | None, score: float | None) -> None:
             nonlocal attempted, accepted, rejected
             attempted += 1
-            if not torgue_matches(selected):
-                rejected += 1
-                return
-            final_refs = self._final_refs(request, selected, forced_elements)
-            build_key = tuple(final_refs or ())
-            if final_refs is None or build_key in seen:
-                rejected += 1
-                return
-            seen.add(build_key)
-            seed = rng.randint(100, 9999)
-            decoded = self._decoded(request, final_refs, seed)
-            stats = item_display_resolver.resolve_weapon_stats(decoded)
-            if stats.get("dps") is None:
+            if build is None or score is None:
                 rejected += 1
                 return
             accepted += 1
-            score_info = self._score_stats(stats, request.score_profile, language)
-            score = float(score_info.get("sort_score") or 0.0)
             if len(heap) >= top_n and score <= heap[0][0]:
                 return
-            candidate = self._candidate(
-                request, selected, forced_elements, seed, language,
-                final_refs=final_refs, decoded=decoded, stats=stats,
-                score_info=score_info,
-            )
+            final_refs, seed = build
+            candidate = self._candidate(request, final_refs, forced_elements, seed, language)
             if candidate is None:
                 rejected += 1
                 return
@@ -1291,52 +1470,82 @@ class WeaponGodRollOptimizer:
                 heapq.heappush(heap, row)
             elif score > heap[0][0]:
                 heapq.heapreplace(heap, row)
-            if progress is not None and (attempted == 1 or attempted % 250 == 0):
-                progress({
-                    "attempted": attempted,
-                    "accepted": accepted,
-                    "rejected": rejected,
-                    "best_dps": max(
-                        (float(self._numeric_stat(item[2].get("stats", {}).get("dps"), "dps") or 0.0) for item in heap),
-                        default=0.0,
-                    ),
-                    "best_score": max((item[0] for item in heap), default=0.0),
-                    "elapsed": time.perf_counter() - start,
-                })
+
+        def consider(selected: list[str]) -> None:
+            build = prepare(selected)
+            record(build, local_rank(score_refs(build[0])) if build is not None else None)
 
         # Warm the Top-K heap so a large legal frontier still yields useful
         # results before the exact traversal reaches its deadline.
         warm_limit = min(1_000, max(0, max_samples // 10))
         warm_deadline = min(deadline, start + min(0.75, max(0.1, request.time_limit * 0.15)))
-        while attempted < warm_limit and time.perf_counter() < warm_deadline:
+        while not request.full_search and attempted < warm_limit and time.perf_counter() < warm_deadline:
             if cancelled is not None and cancelled():
                 break
             selected = self._sample_parts(request, composition, required, rng)
             if selected is None:
                 attempted += 1
                 rejected += 1
-                continue
-            consider(selected)
+            else:
+                consider(selected)
+            if attempted == 1 or attempted % 250 == 0:
+                report()
 
         complete = False
         if request.mode == "legal" and not stopped():
-            complete = True
-            for selected in self._enumerate_legal_parts(request, composition, required, stopped):
-                if stopped():
-                    complete = False
-                    break
-                exact_examined += 1
-                consider(selected)
-            if stopped():
-                complete = False
+            candidates = self._enumerate_legal_parts(
+                request, composition, required, stopped, set_total if request.full_search else None,
+            )
+            workers = 1
+            if parallel and request.full_search:
+                # Exact enumeration publishes its count before yielding the first build.
+                first = next(candidates, None)
+                candidates = chain((first,), candidates) if first is not None else iter(())
+                available = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+                workers = _full_search_worker_count(available, total or 0)
+            if workers > 1:
+                def batches():
+                    while not stopped():
+                        batch = [prepare(selected) for selected in islice(candidates, 512)]
+                        if not batch:
+                            return
+                        yield batch, [score_refs(build[0]) if build is not None else None for build in batch]
+
+                ranked = _parallel_scores(batches(), rank, workers, stopped)
+                try:
+                    for batch, scores in ranked:
+                        for build, score in zip(batch, scores, strict=True):
+                            if stopped():
+                                break
+                            exact_examined += 1
+                            record(build, score)
+                            if attempted == 1 or attempted % 250 == 0:
+                                report()
+                finally:
+                    ranked.close()
+            else:
+                for selected in candidates:
+                    if stopped():
+                        break
+                    exact_examined += 1
+                    consider(selected)
+                    if attempted == 1 or attempted % 250 == 0:
+                        report()
+            complete = not stopped()
         else:
             while not stopped():
                 selected = self._sample_parts(request, composition, required, rng)
                 if selected is None:
                     attempted += 1
                     rejected += 1
-                    continue
-                consider(selected)
+                else:
+                    consider(selected)
+                if attempted == 1 or attempted % 250 == 0:
+                    report()
+
+        report(force=True)
+        was_cancelled = bool(cancelled is not None and cancelled())
+        complete = complete and not was_cancelled
 
         results = [row[2] for row in sorted(heap, key=lambda item: (-item[0], item[1]))]
         for index, candidate in enumerate(results, 1):
@@ -1351,10 +1560,11 @@ class WeaponGodRollOptimizer:
             "results": results,
             "attempted": attempted,
             "exact_examined": exact_examined,
+            "total": total,
             "accepted": accepted,
             "rejected": rejected,
             "elapsed": elapsed,
-            "cancelled": bool(cancelled is not None and cancelled()),
+            "cancelled": was_cancelled,
             "complete": complete,
             "search_kind": "exact_legal" if complete else "budgeted_anytime",
             "mode": request.mode,
@@ -1365,3 +1575,82 @@ class WeaponGodRollOptimizer:
         if complete:
             self._search_cache[cache_key] = copy.deepcopy(result)
         return result
+
+
+def _rank_parts(
+    root_id: str, level: int, composition_ref: str, profile: str, keys: frozenset[str],
+    refs: tuple[str, ...],
+) -> float | None:
+    stats = item_display_resolver.resolve_weapon_stats_from_parts(
+        root_id, level, (composition_ref, *refs), keys=keys,
+    )
+    if stats.get("dps") is None:
+        return None
+    return WeaponGodRollOptimizer._score_stats(stats, profile, details=False)["sort_score"]
+
+
+_worker_rank = lru_cache(maxsize=16384)(_rank_parts)
+
+
+def _full_search_worker_count(available_cpus: int, combinations: int) -> int:
+    # Leave CPU time for enumeration and the UI, and enough work per process
+    # to pay for spawning it and loading its own copy of the stat data.
+    # ProcessPoolExecutor supports at most 61 worker processes on Windows.
+    return max(1, min(61, available_cpus * 2 // 3, combinations // 20_000))
+
+
+def _rank_batch(args, part_lists):
+    return [_worker_rank(*args, refs) if refs is not None else None for refs in part_lists]
+
+
+def _parallel_scores(batches, rank, workers: int, stopped: Callable[[], bool]):
+    """Score a bounded number of batches and yield them in enumeration order."""
+    pool = None
+    try:
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+    except (OSError, RuntimeError):
+        pass
+    use_pool = pool is not None
+    pending = deque()
+
+    def enqueue():
+        nonlocal use_pool
+        batch = next(batches, None)
+        if batch is None:
+            return False
+        builds, part_lists = batch
+        future = None
+        if use_pool:
+            try:
+                future = pool.submit(_rank_batch, rank.args, part_lists)
+            except (OSError, RuntimeError):
+                use_pool = False
+        pending.append((builds, part_lists, future))
+        return True
+
+    try:
+        for _ in range(workers * 2):
+            if not enqueue():
+                break
+        while pending and not stopped():
+            builds, part_lists, future = pending.popleft()
+            scores = None
+            while future is not None and not stopped():
+                try:
+                    scores = future.result(timeout=0.05)
+                    break
+                except TimeoutError:
+                    continue
+                except BrokenProcessPool:
+                    use_pool = False
+                    break
+            if stopped():
+                return
+            if scores is None:
+                scores = [rank(refs) if refs is not None else None for refs in part_lists]
+            yield builds, scores
+            if not stopped():
+                enqueue()
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
